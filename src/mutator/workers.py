@@ -182,10 +182,36 @@ def _link_children(worker_dir: Path, real_dir: Path, skip: set[str]) -> None:
         destination = worker_dir / child.name
         if destination.exists() or destination.is_symlink():
             continue
-        if _copied_bundle(child):
-            _copy_bundle(child, destination)
-            continue
+        _place_child(destination, child)
+
+
+def _place_child(destination: Path, child: Path) -> None:
+    if _copied_bundle(child):
+        _copy_bundle(child, destination)
+    elif child.is_dir() and not child.is_symlink() and _holds_python(child):
+        _mirror(destination, child)
+    else:
         symlink(destination, child)
+
+
+def _holds_python(directory: Path) -> bool:
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [name for name in dirnames if _keep_dir(name)]
+        if any(name.endswith(".py") for name in filenames):
+            return True
+    return False
+
+
+def _mirror(worker_dir: Path, real_dir: Path) -> None:
+    """Real directories with linked files, for a tree that holds Python.
+
+    A linked directory lets a path such as ``tests/unit/../..``, which pytest
+    puts on ``sys.path``, leave the worker: the OS follows the link before
+    ``..``, so imports would load the original, unmutated source.
+    """
+
+    worker_dir.mkdir()
+    _link_children(worker_dir, real_dir, set())
 
 
 # Node, and Vite in front of it, resolve a relative import from the real path
@@ -319,9 +345,26 @@ def _overlay(worker: Path, root: Path, relative: str, original: bytes) -> None:
     for index, _segment in enumerate(segments[:-1]):
         rel_dir = Path(*segments[: index + 1])
         _link_children(worker / rel_dir, root / rel_dir, {segments[index + 1]})
+        _copy_package_init(worker / rel_dir, root / rel_dir)
     destination = worker.joinpath(*segments)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(original)
+
+
+def _copy_package_init(worker_dir: Path, real_dir: Path) -> None:
+    """Make a package's ``__init__.py`` on the source path a real file.
+
+    Code that locates a package through ``Path(pkg.__file__).resolve()`` would
+    follow a linked ``__init__.py`` back to the original tree and import the
+    unmutated source from there.
+    """
+
+    init = real_dir / "__init__.py"
+    destination = worker_dir / "__init__.py"
+    if not init.is_file() or not destination.is_symlink():
+        return
+    destination.unlink()
+    destination.write_bytes(init.read_bytes())
 
 
 def create_workers(

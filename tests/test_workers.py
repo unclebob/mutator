@@ -1,9 +1,10 @@
 import errno
+import os
 from pathlib import Path
 
 import pytest
 
-from mutator.workers import delete_tree
+from mutator.workers import create_workers, delete_tree
 
 
 def test_delete_tree_retries_when_a_directory_gains_a_file(tmp_path, monkeypatch):
@@ -126,3 +127,57 @@ def test_delete_tree_reraises_after_the_attempts_are_exhausted(tmp_path, monkeyp
     assert caught.value.errno == errno.ENOTEMPTY
     assert sleeps == [0.25, 0.5]
     assert tree.exists()
+
+
+
+def _project(root: Path) -> None:
+    package = root / "pkg"
+    (package / "src").mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "src" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package / "other.py").write_text("", encoding="utf-8")
+
+
+def test_package_inits_on_the_source_path_resolve_inside_the_worker(tmp_path):
+    root = tmp_path / "proj"
+    _project(root)
+    original = (root / "pkg" / "src" / "mod.py").read_bytes()
+
+    [worker] = create_workers(tmp_path / "run", root, "pkg/src/mod.py", original, 1)
+
+    for init in (worker / "pkg" / "__init__.py", worker / "pkg" / "src" / "__init__.py"):
+        assert not init.is_symlink()
+        assert init.resolve().is_relative_to(worker.resolve())
+    assert (worker / "pkg" / "other.py").is_symlink()
+
+
+def test_a_mutated_package_init_is_the_worker_copy(tmp_path):
+    root = tmp_path / "proj"
+    _project(root)
+    original = (root / "pkg" / "src" / "__init__.py").read_bytes()
+
+    [worker] = create_workers(tmp_path / "run", root, "pkg/src/__init__.py", original, 1)
+
+    init = worker / "pkg" / "src" / "__init__.py"
+    assert not init.is_symlink()
+    assert init.read_bytes() == original
+
+
+def test_a_python_tree_beside_the_source_is_mirrored_not_linked(tmp_path):
+    root = tmp_path / "proj"
+    _project(root)
+    (root / "tests" / "unit").mkdir(parents=True)
+    (root / "tests" / "unit" / "test_mod.py").write_text("", encoding="utf-8")
+    (root / "docs").mkdir()
+    (root / "docs" / "index.md").write_text("", encoding="utf-8")
+    original = (root / "pkg" / "src" / "mod.py").read_bytes()
+
+    [worker] = create_workers(tmp_path / "run", root, "pkg/src/mod.py", original, 1)
+
+    assert not (worker / "tests").is_symlink()
+    assert not (worker / "tests" / "unit").is_symlink()
+    assert (worker / "tests" / "unit" / "test_mod.py").is_symlink()
+    escaped = Path(os.path.realpath(worker / "tests" / "unit" / ".." / ".."))
+    assert escaped == worker.resolve()
+    assert (worker / "docs").is_symlink()
