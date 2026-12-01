@@ -1,7 +1,6 @@
 """Find mutation sites.
 
 Clojure follows clj-mutate's symbol rules. Go follows mutate4go, including
-one-way `*` to `/`. Java follows mutate4java. TypeScript, Rust, Python, and
 one-way `*` to `/`. Java follows mutate4java. TypeScript, Rust, Python, Dart,
 and Swift use the same decisions as Java, spelled in that language. Dart
 leaves null safety (`?.`, `??`, `x!`), `%`, `~/`, `is`, and `as` alone. Swift

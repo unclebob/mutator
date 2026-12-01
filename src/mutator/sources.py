@@ -15,6 +15,10 @@ Swift adds its own names. A directory component that ends with ``Tests``
 (``Tests``, ``AppTests``) is a test target at any depth, and so is a file
 named ``*Tests.swift``. ``.build``, ``.swiftpm``, and ``DerivedData`` are
 crapper SKIP_DIRS.
+
+Dart skips ``integration_test`` and ``test_driver`` at any depth for ``.dart``
+files (from crapper's DART_TEST_DIRS), along with ``*_test.dart``, generated
+Dart suffixes, and ``.dart_tool``.
 """
 
 from __future__ import annotations
@@ -46,6 +50,14 @@ def _swift_test_relative(relative: Path) -> bool:
     return any(part.endswith("Tests") for part in relative.parts[:-1])
 
 
+def _dart_test_relative(relative: Path, dart_test_dirs: set[str]) -> bool:
+    """Dart integration and driver test directories apply only to `.dart` files."""
+
+    if relative.suffix != ".dart":
+        return False
+    return any(part in dart_test_dirs for part in relative.parts[:-1])
+
+
 def _relative_to(path: Path, root: Path) -> Path | None:
     try:
         return path.resolve().relative_to(root.resolve())
@@ -65,6 +77,8 @@ def is_mutable_source(path: Path, root: Path, crapper) -> bool:
         return False
     if _swift_test_relative(relative):
         return False
+    if _dart_test_relative(relative, set(crapper.discover.DART_TEST_DIRS)):
+        return False
     return not crapper.discover.is_test_file(path.name)
 
 
@@ -75,6 +89,8 @@ def is_skipped_test(path: Path, root: Path, crapper) -> bool:
     if relative is not None and is_test_path(relative, set(crapper.discover.TEST_DIRS)):
         return True
     if relative is not None and _swift_test_relative(relative):
+        return True
+    if relative is not None and _dart_test_relative(relative, set(crapper.discover.DART_TEST_DIRS)):
         return True
     return crapper.discover.is_test_file(path.name)
 

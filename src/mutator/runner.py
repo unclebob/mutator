@@ -228,6 +228,8 @@ def _dart_plan(root: Path, source: Path) -> tuple[Command, Path]:
     directory = _nearest_marker(source, root, ("pubspec.yaml",))
     flutter = ensure_crapper().dart_coverage.is_flutter(directory)
     return ["flutter" if flutter else "dart", "test"], directory
+
+
 def _xcode_flag(project: Path) -> str:
     if project.suffix == ".xcworkspace":
         return "-workspace"
