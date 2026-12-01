@@ -57,6 +57,14 @@ CASES = {
     "DerivedData/App.swift": False,
     "src/pkg/Tests/Hidden.swift": False,
     "src/pkg/test/Kept.swift": True,
+    "integration_test/helper.dart": False,
+    "test_driver/driver.dart": False,
+    "packages/app/integration_test/helper.dart": False,
+    "integration_test/helper.py": True,
+    "lib/app_test.dart": False,
+    "lib/app.g.dart": False,
+    ".dart_tool/generated.dart": False,
+    "lib/app.dart": True,
 }
 
 
@@ -159,6 +167,13 @@ def test_an_explicit_skip_dir_file_is_not_reported_as_a_test(tmp_path, capsys):
     chosen = select_files(parse_args(["--root", str(tmp_path), str(build)]))
     assert chosen == []
     assert "Skipping test file" not in capsys.readouterr().err
+
+
+def test_an_explicit_dart_test_dir_file_is_reported_as_a_test(tmp_path, capsys):
+    helper = _write(tmp_path, "integration_test/helper.dart", "int ok() => 1;\n")
+    chosen = select_files(parse_args(["--root", str(tmp_path), str(helper)]))
+    assert chosen == []
+    assert "Skipping test file" in capsys.readouterr().err
 
 
 def test_a_skip_directory_is_not_entered(tmp_path):
