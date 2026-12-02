@@ -4,9 +4,9 @@ Each worker is a directory under target/mutation-workers. Project files are
 linked in. An Xcode project, workspace, or asset catalog is copied instead.
 xcodebuild realpaths a project symlink and would compile the original tree.
 actool does not follow a symlinked catalog, so a mutant that still compiles
-is reported killed. The file under test is a private copy, so workers can
-mutate it at the same time without touching the original tree. The overlay
-is removed when the file's mutants finish.
+is reported killed. The file under test and mutable build trees are private
+copies, so workers can mutate and compile at the same time without touching
+the original tree. The overlay is removed when the file's mutants finish.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ SKIP_LINK = frozenset(
         "venv",
         "target",
         "dist",
+        "dist-newstyle",
         "build",
         "out",
         "coverage",
@@ -46,7 +47,9 @@ SKIP_LINK = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".clj-kondo",
+        ".stack-work",
         ".gradle",
+        ".dub",
         ".build",
         ".swiftpm",
         "DerivedData",
@@ -69,6 +72,13 @@ CONFIGS = (
     "tsconfig.json",
     "Cargo.toml",
     "Cargo.lock",
+    "cabal.project",
+    "cabal.project.local",
+    "stack.yaml",
+    "stack.yaml.lock",
+    "dub.json",
+    "dub.sdl",
+    "dub.selections.json",
     "pyproject.toml",
     "pytest.ini",
     "setup.cfg",
@@ -432,6 +442,7 @@ def _report(file_key: str, site: Site) -> None:
 
 def _run_all(
     directories: list[Path],
+    timeouts: dict[Path, float],
     sites: list[Site],
     outcomes: dict[str, str],
     root: Path,
@@ -440,7 +451,6 @@ def _run_all(
     runner,
     command: Command,
     cwd: Path,
-    timeout: float,
     file_key: str,
 ) -> None:
     pending: Queue = Queue()
@@ -461,7 +471,7 @@ def _run_all(
                 runner,
                 command,
                 cwd,
-                timeout,
+                timeouts[directory],
                 file_key,
             )
             for directory in directories
@@ -470,15 +480,28 @@ def _run_all(
             future.result()
 
 
-def _probe_worker(
-    directory: Path, root: Path, runner, command: Command, cwd: Path
-) -> WorkerBuildFailure | None:
-    """Run the tests on the unmutated overlay. ``None`` means they passed."""
+def _worker_baselines(
+    directories: list[Path],
+    runner,
+    command: Command,
+    root: Path,
+    cwd: Path,
+    timeout_factor: float,
+) -> tuple[dict[Path, float], WorkerBuildFailure | None]:
+    """Warm every overlay and derive mutant timeouts in that same environment."""
 
-    result = runner.run(command, mapped_cwd(directory, root, cwd), None)
-    if result.code == 0:
-        return None
-    return WorkerBuildFailure(result.output)
+    def run(directory: Path):
+        result = runner.run(command, mapped_cwd(directory, root, cwd), None)
+        return directory, result
+
+    with ThreadPoolExecutor(max_workers=len(directories)) as pool:
+        results = list(pool.map(run, directories))
+    timeouts: dict[Path, float] = {}
+    for directory, result in results:
+        if result.code != 0 or result.timed_out:
+            return {}, WorkerBuildFailure(result.output)
+        timeouts[directory] = max(2.0, result.seconds * timeout_factor)
+    return timeouts, None
 
 
 def run_mutants(
@@ -490,14 +513,15 @@ def run_mutants(
     runner,
     command: Command,
     cwd: Path,
-    timeout: float,
+    timeout_factor: float,
     file_key: str,
     outcomes: dict[str, str],
 ) -> WorkerBuildFailure | None:
     """Mutate ``sites`` in parallel overlays of ``root``. The source stays put.
 
-    The unmutated overlay runs once before any mutant. A failure there is
-    returned, and nothing is recorded as killed.
+    Every unmutated overlay runs once before any mutant. A failure there is
+    returned, and nothing is recorded as killed. The warm-up duration also
+    determines that worker's mutant timeout.
     """
 
     if not sites:
@@ -509,21 +533,25 @@ def run_mutants(
         directories = create_workers(
             base, root, relative, original, worker_count(len(sites), max_workers)
         )
-        failure = _probe_worker(directories[0], root, runner, command, cwd)
-        if failure is None:
-            _run_all(
-                directories,
-                sites,
-                outcomes,
-                root,
-                relative,
-                original,
-                runner,
-                command,
-                cwd,
-                timeout,
-                file_key,
-            )
+        timeouts, failure = _worker_baselines(
+            directories, runner, command, root, cwd, timeout_factor
+        )
+        if failure is not None:
+            return failure
+        _run_all(
+            directories,
+            timeouts,
+            sites,
+            outcomes,
+            root,
+            relative,
+            original,
+            runner,
+            command,
+            cwd,
+            file_key,
+        )
+        return None
     finally:
         delete_tree(base)
     return failure

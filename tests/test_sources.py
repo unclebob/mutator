@@ -5,8 +5,12 @@ from pathlib import Path
 
 from mutator.cli import _comma_and, parse_args, select_files
 from mutator.crapper_link import ensure_crapper
-from mutator.sources import is_mutable_source, is_skipped_test, is_test_path, iter_source_files
-
+from mutator.sources import (
+    is_mutable_source,
+    is_skipped_test,
+    is_test_path,
+    iter_source_files,
+)
 
 SOURCE = "def place(x):\n    return x > 0\n"
 JAVA = "class Foo { boolean ok() { return true; } }\n"
