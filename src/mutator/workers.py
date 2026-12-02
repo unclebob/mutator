@@ -1,9 +1,12 @@
 """Run mutants in symlink overlays, the way clj-mutate runs its workers.
 
 Each worker is a directory under target/mutation-workers. Project files are
-linked in. The file under test is a private copy, so workers can mutate it at
-the same time without touching the original tree. The overlay is removed when
-the file's mutants finish.
+linked in. An Xcode project, workspace, or asset catalog is copied instead.
+xcodebuild realpaths a project symlink and would compile the original tree.
+actool does not follow a symlinked catalog, so a mutant that still compiles
+is reported killed. The file under test is a private copy, so workers can
+mutate it at the same time without touching the original tree. The overlay
+is removed when the file's mutants finish.
 """
 
 from __future__ import annotations
@@ -11,8 +14,10 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock
@@ -42,6 +47,9 @@ SKIP_LINK = frozenset(
         ".mypy_cache",
         ".clj-kondo",
         ".gradle",
+        ".build",
+        ".swiftpm",
+        "DerivedData",
     }
 )
 
@@ -77,7 +85,7 @@ def worker_count(site_count: int, requested: int | None) -> int:
 
     processors = os.cpu_count() or 1
     limit = processors if requested is None else requested
-    return max(1, min(site_count, processors, limit))
+    return min(site_count, processors, limit)
 
 
 def new_run_dir(root: Path) -> Path:
@@ -93,20 +101,39 @@ def symlink(link: Path, target: Path) -> None:
     link.symlink_to(target.resolve())
 
 
-def delete_tree(path: Path) -> None:
-    """Remove a worker tree without following a link into the real project."""
+def delete_tree(path: Path, attempts: int = 20, sleep=time.sleep) -> None:
+    """Remove a worker tree without following a link into the real project.
 
+    Gradle can still be flushing a test report when the client exits, so a
+    directory that looked empty can gain a file before ``rmdir``. Retry the
+    walk instead of aborting the file's mutation run.
+    """
+
+    last: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            _delete_once(path)
+            return
+        except OSError as error:
+            last = error
+            if attempt + 1 < attempts:
+                sleep(0.25 * (attempt + 1))
+    if last is not None:
+        raise last
+
+
+def _delete_once(path: Path) -> None:
     if path.is_symlink():
-        path.unlink()
+        path.unlink(missing_ok=True)
         return
     if not path.exists():
         return
     if path.is_dir():
         for child in list(path.iterdir()):
-            delete_tree(child)
+            _delete_once(child)
         path.rmdir()
         return
-    path.unlink()
+    path.unlink(missing_ok=True)
 
 
 def _copy_configs(worker: Path, root: Path, relative: str) -> None:
@@ -119,6 +146,33 @@ def _copy_configs(worker: Path, root: Path, relative: str) -> None:
         (worker / name).write_bytes(source.read_bytes())
 
 
+def _copied_bundle(path: Path) -> bool:
+    """A directory the build realpaths or will not follow as a link.
+
+    A file that merely ends in one of these suffixes stays a link. So does a
+    directory that only contains a catalog: opening the catalog follows that
+    parent link and sees the real tree.
+    """
+
+    return path.is_dir() and path.suffix in {".xcodeproj", ".xcworkspace", ".xcassets"}
+
+
+def _copy_bundle(source: Path, destination: Path) -> None:
+    """A real directory tree, so realpath stays inside the worker."""
+
+    destination.mkdir(parents=True)
+    for child in source.iterdir():
+        _place_bundle_entry(destination, child)
+
+
+def _place_bundle_entry(destination: Path, child: Path) -> None:
+    target = destination / child.name
+    if child.is_dir():
+        _copy_bundle(child, target)
+        return
+    target.write_bytes(child.read_bytes())
+
+
 def _link_children(worker_dir: Path, real_dir: Path, skip: set[str]) -> None:
     if not real_dir.is_dir():
         return
@@ -127,6 +181,9 @@ def _link_children(worker_dir: Path, real_dir: Path, skip: set[str]) -> None:
             continue
         destination = worker_dir / child.name
         if destination.exists() or destination.is_symlink():
+            continue
+        if _copied_bundle(child):
+            _copy_bundle(child, destination)
             continue
         symlink(destination, child)
 
@@ -246,7 +303,7 @@ def _copy_importer(worker: Path, root: Path, relative: str) -> None:
         if current.is_symlink():
             _expand_directory(current, real)
         elif not current.exists():
-            current.mkdir(parents=True)
+            current.mkdir()
     destination = worker / relative
     if destination.is_symlink():
         destination.unlink()
@@ -283,6 +340,13 @@ def create_workers(
             _copy_importer(worker, root, importer)
         created.append(worker)
     return created
+
+
+@dataclass(frozen=True)
+class WorkerBuildFailure:
+    """The unmutated worker could not run the tests. This is not a kill."""
+
+    output: str
 
 
 def mapped_cwd(worker: Path, root: Path, cwd: Path) -> Path:
@@ -406,6 +470,17 @@ def _run_all(
             future.result()
 
 
+def _probe_worker(
+    directory: Path, root: Path, runner, command: Command, cwd: Path
+) -> WorkerBuildFailure | None:
+    """Run the tests on the unmutated overlay. ``None`` means they passed."""
+
+    result = runner.run(command, mapped_cwd(directory, root, cwd), None)
+    if result.code == 0:
+        return None
+    return WorkerBuildFailure(result.output)
+
+
 def run_mutants(
     root: Path,
     source: Path,
@@ -418,29 +493,37 @@ def run_mutants(
     timeout: float,
     file_key: str,
     outcomes: dict[str, str],
-) -> None:
-    """Mutate ``sites`` in parallel overlays of ``root``. The source stays put."""
+) -> WorkerBuildFailure | None:
+    """Mutate ``sites`` in parallel overlays of ``root``. The source stays put.
+
+    The unmutated overlay runs once before any mutant. A failure there is
+    returned, and nothing is recorded as killed.
+    """
 
     if not sites:
-        return
+        return None
     base = new_run_dir(root)
+    failure: WorkerBuildFailure | None = None
     try:
         relative = source.resolve().relative_to(root.resolve()).as_posix()
         directories = create_workers(
             base, root, relative, original, worker_count(len(sites), max_workers)
         )
-        _run_all(
-            directories,
-            sites,
-            outcomes,
-            root,
-            relative,
-            original,
-            runner,
-            command,
-            cwd,
-            timeout,
-            file_key,
-        )
+        failure = _probe_worker(directories[0], root, runner, command, cwd)
+        if failure is None:
+            _run_all(
+                directories,
+                sites,
+                outcomes,
+                root,
+                relative,
+                original,
+                runner,
+                command,
+                cwd,
+                timeout,
+                file_key,
+            )
     finally:
         delete_tree(base)
+    return failure
