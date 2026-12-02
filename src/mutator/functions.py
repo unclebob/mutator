@@ -66,6 +66,8 @@ def is_private(language: str, name: str, source: str, start: int, end: int) -> b
         return re.match(r"pub\s", header) is None
     if language == "typescript":
         return _typescript_private(name, header)
+    if language == "dart":
+        return name.startswith("_")
     if language == "swift":
         return _swift_private(header)
     return False
