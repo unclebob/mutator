@@ -96,6 +96,10 @@ def _d_scoped_private_functions(source: str) -> frozenset[tuple[str, int]]:
     return frozenset(found)
 
 
+def _swift_private(header: str) -> bool:
+    return re.search(r"\b(?:fileprivate|private)\b", header) is not None
+
+
 def is_private(language: str, name: str, source: str, start: int, end: int) -> bool:
     """True when uml-viewer should treat the operation as private."""
 
@@ -117,6 +121,8 @@ def is_private(language: str, name: str, source: str, start: int, end: int) -> b
             name,
             start,
         ) in _d_scoped_private_functions(source)
+    if language == "swift":
+        return _swift_private(header)
     return False
 
 
