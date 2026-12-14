@@ -11,6 +11,7 @@ is removed when the file's mutants finish.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -189,9 +190,10 @@ def _link_children(worker_dir: Path, real_dir: Path, skip: set[str]) -> None:
 
 
 # Node, and Vite in front of it, resolve a relative import from the real path
-# of the module. A symlinked test therefore loads the original source.
+# of the module, and a ``#`` import from the package.json nearest to that real
+# path. A symlinked test therefore loads the original source.
 _SPECIFIER = re.compile(
-    r"""(?:from|import|require)\s*\(?\s*['"](\.[^'"]+)['"]""",
+    r"""(?:from|import|require)\s*\(?\s*['"]([.#][^'"]+)['"]""",
 )
 _EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 
@@ -199,10 +201,61 @@ _EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 def _specifiers(text: str) -> list[str]:
     found = []
     for match in _SPECIFIER.finditer(text):
-        specifier = match.group(1).split("?", 1)[0].split("#", 1)[0]
+        specifier = match.group(1)
         if specifier.startswith("."):
-            found.append(specifier)
+            specifier = specifier.split("?", 1)[0].split("#", 1)[0]
+        found.append(specifier)
     return found
+
+
+def _package_imports(directory: Path, root: Path) -> tuple[Path, dict]:
+    """The nearest package.json's directory, and the ``imports`` it declares."""
+
+    while directory != root and not (directory / "package.json").is_file():
+        directory = directory.parent
+    try:
+        manifest = json.loads((directory / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return directory, {}
+    imports = manifest.get("imports") if isinstance(manifest, dict) else None
+    return directory, imports if isinstance(imports, dict) else {}
+
+
+def _import_targets(entry) -> list[str]:
+    """Every path an ``imports`` entry can give, whatever the conditions."""
+
+    if isinstance(entry, str):
+        return [entry]
+    if isinstance(entry, dict):
+        entry = list(entry.values())
+    if isinstance(entry, list):
+        return [target for item in entry for target in _import_targets(item)]
+    return []
+
+
+def _aliased(specifier: str, imports: dict) -> list[str]:
+    """The paths a ``#`` specifier stands for, relative to the package."""
+
+    found = []
+    for key, entry in imports.items():
+        start, star, end = key.partition("*")
+        if not star and specifier == key:
+            found.extend(_import_targets(entry))
+        elif star and specifier.startswith(start) and specifier.endswith(end):
+            middle = specifier[len(start) : len(specifier) - len(end)]
+            found.extend(target.replace("*", middle) for target in _import_targets(entry))
+    return found
+
+
+def _import_candidates(importer: Path, root: Path, specifier: str) -> list[Path]:
+    if specifier.startswith("."):
+        return _candidates(importer.parent, specifier)
+    package, imports = _package_imports(importer.parent, root)
+    return [
+        candidate
+        for target in _aliased(specifier, imports)
+        for candidate in _candidates(package, target)
+    ]
 
 
 def _stem(base: Path) -> Path:
@@ -237,7 +290,7 @@ def _imported_files(importer: Path, root: Path) -> set[Path]:
         return set()
     found = set()
     for specifier in _specifiers(text):
-        for candidate in _candidates(importer.parent, specifier):
+        for candidate in _import_candidates(importer, root, specifier):
             local = _inside(root, candidate)
             if local is not None and local.is_file():
                 found.add(local.resolve())
@@ -257,7 +310,7 @@ def _source_files(root: Path):
 
 
 def importers_of(root: Path, relative: str) -> set[str]:
-    """Modules that reach ``relative`` through a relative import.
+    """Modules that reach ``relative`` through a relative or ``#`` import.
 
     Those modules have to be real files in the worker. A symlink would send
     Node back to the original tree.

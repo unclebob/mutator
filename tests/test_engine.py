@@ -259,6 +259,33 @@ def test_node_imports_the_worker_copy_through_a_relative_specifier(tmp_path):
     assert source.read_text(encoding="utf-8") == 'export const value = "real"\n'
 
 
+def test_a_test_that_imports_through_package_json_imports_loads_the_worker_source(tmp_path):
+    source = tmp_path / "src" / "find.mjs"
+    source.parent.mkdir()
+    source.write_text('export const value = "real"\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"imports": {"#src/*": "./src/*"}}\n', encoding="utf-8")
+    user = tmp_path / "tests" / "use.mjs"
+    user.parent.mkdir()
+    user.write_text('import { value } from "#src/find.mjs";\nconsole.log(value)\n', encoding="utf-8")
+
+    base = new_run_dir(tmp_path)
+    try:
+        worker = create_workers(base, tmp_path, "src/find.mjs", source.read_bytes(), 1)[0]
+        (worker / "src" / "find.mjs").write_text('export const value = "worker"\n', encoding="utf-8")
+        assert not (worker / "tests" / "use.mjs").is_symlink()
+        if shutil.which("node"):
+            completed = subprocess.run(
+                ["node", "tests/use.mjs"],
+                cwd=worker,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert completed.stdout.strip() == "worker"
+    finally:
+        delete_tree(base)
+
+
 def test_a_mutation_run_leaves_the_project_tree_unchanged(tmp_path):
     path = tmp_path / "src" / "demo.py"
     path.parent.mkdir()
