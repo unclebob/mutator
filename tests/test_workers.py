@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from mutator.workers import delete_tree
+from mutator.workers import delete_tree, importers_of
 
 
 def test_delete_tree_retries_when_a_directory_gains_a_file(tmp_path, monkeypatch):
@@ -126,3 +126,49 @@ def test_delete_tree_reraises_after_the_attempts_are_exhausted(tmp_path, monkeyp
     assert caught.value.errno == errno.ENOTEMPTY
     assert sleeps == [0.25, 0.5]
     assert tree.exists()
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_importers_of_follows_the_imports_of_the_nearest_package_json(tmp_path):
+    _write(
+        tmp_path / "package.json",
+        """{"imports": {
+            "#src/*": "./src/*",
+            "#bare/*": "./src/*.ts",
+            "#built/*.js": "./src/*.ts",
+            "#target": {"browser": null, "default": ["./src/target.ts"]}
+        }}""",
+    )
+    _write(tmp_path / "src" / "target.ts", "export const x = 1;\n")
+    _write(tmp_path / "test" / "pattern.ts", "import { x } from '#src/target.ts';\n")
+    _write(tmp_path / "test" / "bare.ts", "import { x } from \"#bare/target\";\n")
+    _write(tmp_path / "test" / "suffix.ts", "import { x } from '#built/target.js';\n")
+    _write(tmp_path / "test" / "exact.ts", "import { x } from '#target';\n")
+    _write(tmp_path / "test" / "outer.ts", "import './pattern.ts';\n")
+    _write(tmp_path / "test" / "undeclared.ts", "import '#other/target.ts';\n")
+    _write(tmp_path / "test" / "longer.ts", "import '#target/more';\n")
+    _write(tmp_path / "test" / "sibling.ts", "import '#src/other.ts';\n")
+    # Another package has its own imports, so `#src` means nothing there.
+    _write(tmp_path / "packages" / "a" / "package.json", "{}")
+    _write(tmp_path / "packages" / "a" / "own.ts", "import '#src/target.ts';\n")
+    assert importers_of(tmp_path, "src/target.ts") == {
+        "test/bare.ts",
+        "test/exact.ts",
+        "test/outer.ts",
+        "test/pattern.ts",
+        "test/suffix.ts",
+    }
+
+
+@pytest.mark.parametrize("manifest", [None, "not json", "[]", '{"imports": []}', '{"imports": {"#a": 1}}'])
+def test_importers_of_ignores_a_manifest_without_imports(tmp_path, manifest):
+    if manifest is not None:
+        _write(tmp_path / "package.json", manifest)
+    _write(tmp_path / "a.ts", "export const x = 1;\n")
+    _write(tmp_path / "aliased.ts", "import '#a';\n")
+    _write(tmp_path / "relative.ts", "import './a';\n")
+    assert importers_of(tmp_path, "a.ts") == {"relative.ts"}
