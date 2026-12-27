@@ -93,6 +93,56 @@ def test_mutants_are_killed_or_kept_and_the_snapshot_is_differential(tmp_path):
     assert runner.calls - first_calls == 5
 
 
+def _run(path, root, runner, *, mutate_all=False):
+    return mutate_file(
+        path,
+        root,
+        runner=runner,
+        covered_lines=None,
+        ignore_coverage=True,
+        mutate_all=mutate_all,
+        lines=None,
+        test_command="fake",
+        timeout_factor=10,
+        mutation_warning=50,
+        baselines={},
+    )
+
+
+def test_a_killed_mutant_stays_killed_when_its_function_moves(tmp_path):
+    path = tmp_path / "src" / "demo.py"
+    path.parent.mkdir()
+    path.write_text(SOURCE, encoding="utf-8")
+    runner = FakeRunner()
+    _run(path, tmp_path, runner, mutate_all=True)
+
+    path.write_text("def note():\n    pass\n\n\n" + SOURCE, encoding="utf-8")
+    runner.calls = 0
+    moved = _run(path, tmp_path, runner)
+
+    # Baseline, the unmutated worker, and the three survivors.
+    assert runner.calls == 5
+    assert sum(form.killed for form in moved.forms) == 1
+    assert sum(form.survived for form in moved.forms) == 3
+
+
+def test_functions_that_share_a_name_keep_their_outcomes_apart(tmp_path):
+    # The later `add` is the one that runs, so every mutant of the earlier one survives.
+    path = tmp_path / "src" / "demo.py"
+    path.parent.mkdir()
+    path.write_text(SOURCE + "\n\n" + SOURCE, encoding="utf-8")
+    runner = FakeRunner()
+    _run(path, tmp_path, runner, mutate_all=True)
+
+    runner.calls = 0
+    again = _run(path, tmp_path, runner)
+
+    # Baseline, the unmutated worker, and the seven survivors.
+    assert runner.calls == 9
+    assert sum(form.killed for form in again.forms) == 1
+    assert sum(form.survived for form in again.forms) == 7
+
+
 def test_uncovered_sites_are_not_executed(tmp_path):
     path = tmp_path / "src" / "demo.py"
     path.parent.mkdir()
