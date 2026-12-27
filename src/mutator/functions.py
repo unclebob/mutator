@@ -21,6 +21,19 @@ def _slice(source: str, start: int, end: int) -> str:
     return "\n".join(lines[start - 1 : end])
 
 
+def _lead_in(source: str, start: int) -> int:
+    """The first of the unbroken lines that run into the function at `start`.
+
+    Decorators and attributes sit there, above the line the function is
+    reported to start on, and they change what it does.
+    """
+
+    lines = _lines(source)
+    while start > 1 and lines[start - 2].strip():
+        start -= 1
+    return start
+
+
 def digest(source: str, start: int, end: int) -> str:
     chunk = "\n".join(line.rstrip() for line in _lines(source)[start - 1 : end])
     return hashlib.sha256(chunk.encode("utf-8")).hexdigest()
@@ -245,7 +258,9 @@ def form_digests(source: str, path: Path, root: Path) -> dict[tuple[str, str], s
     digests = {}
     for key, fns in grouped.items():
         ordered = sorted(fns, key=lambda fn: (fn.start_line, fn.end_line))
-        parts = [digest(source, fn.start_line, fn.end_line) for fn in ordered]
+        parts = [
+            digest(source, _lead_in(source, fn.start_line), fn.end_line) for fn in ordered
+        ]
         digests[key] = hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
     return digests
 

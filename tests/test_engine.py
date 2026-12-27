@@ -143,6 +143,23 @@ def test_functions_that_share_a_name_keep_their_outcomes_apart(tmp_path):
     assert sum(form.survived for form in again.forms) == 7
 
 
+def test_a_change_to_the_lines_leading_into_a_function_reruns_its_kills(tmp_path):
+    # A decorator sits above the line the function is reported to start on.
+    path = tmp_path / "src" / "demo.py"
+    path.parent.mkdir()
+    helpers = "def same(f):\n    return f\n\n\ndef other(f):\n    return f\n\n\n"
+    path.write_text(helpers + "@same\n" + SOURCE, encoding="utf-8")
+    runner = FakeRunner()
+    _run(path, tmp_path, runner, mutate_all=True)
+
+    path.write_text(helpers + "@other\n" + SOURCE, encoding="utf-8")
+    runner.calls = 0
+    _run(path, tmp_path, runner)
+
+    # Baseline, the unmutated worker, and all four sites of `add`.
+    assert runner.calls == 6
+
+
 def test_uncovered_sites_are_not_executed(tmp_path):
     path = tmp_path / "src" / "demo.py"
     path.parent.mkdir()
