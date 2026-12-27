@@ -29,7 +29,7 @@ The first run of a tree executes every covered mutant. Start with the file you a
 ./mutator --max-workers 3 src/demo/core.clj
 ```
 
-Once a snapshot exists, the next run is differential. It reruns survivors and every site in a function whose text changed. Killed mutants in an unchanged function stay killed. `--since-last-run` is that same selection. `--mutate-all` ignores it.
+Once a snapshot exists, the next run is differential. It reruns survivors and every site in a function whose text, or the unbroken lines leading into it, changed. Killed mutants in an unchanged function stay killed, even when code above it moves it. `--since-last-run` is that same selection. `--mutate-all` ignores it.
 
 Exit `0` when every executed mutant was killed. Exit `2` when the baseline tests fail, or the unmutated worker cannot run them. Exit `3` when a mutant survives. A failed baseline does not rewrite the snapshot.
 

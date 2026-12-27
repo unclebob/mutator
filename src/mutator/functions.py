@@ -21,6 +21,19 @@ def _slice(source: str, start: int, end: int) -> str:
     return "\n".join(lines[start - 1 : end])
 
 
+def _lead_in(source: str, start: int) -> int:
+    """The first of the unbroken lines that run into the function at `start`.
+
+    Decorators and attributes sit there, above the line the function is
+    reported to start on, and they change what it does.
+    """
+
+    lines = _lines(source)
+    while start > 1 and lines[start - 2].strip():
+        start -= 1
+    return start
+
+
 def digest(source: str, start: int, end: int) -> str:
     chunk = "\n".join(line.rstrip() for line in _lines(source)[start - 1 : end])
     return hashlib.sha256(chunk.encode("utf-8")).hexdigest()
@@ -82,11 +95,48 @@ def form_id(name: str, private: bool) -> str:
     return f"{prefix}/{name}"
 
 
+def _line_offsets(source: str) -> list[int]:
+    """The byte offset each line starts at."""
+
+    offsets = [0]
+    for line in source.encode("utf-8").split(b"\n"):
+        offsets.append(offsets[-1] + len(line) + 1)
+    return offsets
+
+
+def _namesake_ranks(functions, language: str, source: str) -> dict[int, int]:
+    """Where each function stands among those that share its namespace and form id."""
+
+    seen: dict[tuple[str, str], int] = {}
+    ranks = {}
+    for fn in sorted(functions, key=lambda item: (item.start_line, item.end_line)):
+        private = is_private(language, fn.name, source, fn.start_line, fn.end_line)
+        key = (fn.namespace, form_id(fn.name, private))
+        ranks[id(fn)] = seen.get(key, 0)
+        seen[key] = ranks[id(fn)] + 1
+    return ranks
+
+
 def mutation_id(
-    file: str, namespace: str, form: str, start: int, end: int, original: str, mutant: str
+    file: str,
+    namespace: str,
+    form: str,
+    rank: int,
+    start: int,
+    end: int,
+    original: str,
+    mutant: str,
 ) -> str:
+    """Name a mutant by its function, not by its place in the file.
+
+    `rank` tells namesakes apart, and `start` and `end` count bytes from the
+    function's first line. Offsets from the top of the file would rename every
+    mutant below an edit, and the snapshot could no longer say which of them
+    were already killed.
+    """
+
     return json.dumps(
-        [file, namespace, form, start, end, original, mutant], separators=(",", ":")
+        [file, namespace, form, rank, start, end, original, mutant], separators=(",", ":")
     )
 
 
@@ -155,6 +205,8 @@ def sites_in_file(source: str, path: Path, root: Path, file_key: str) -> list[Si
     privacy = {
         id(fn): is_private(language, fn.name, source, fn.start_line, fn.end_line) for fn in functions
     }
+    line_offsets = _line_offsets(source)
+    ranks = _namesake_ranks(functions, language, source)
     found: list[Site] = []
     for raw in discover_raw(source, language, path.as_posix()):
         owner = _owner(functions, raw.line, raw.start)
@@ -162,6 +214,7 @@ def sites_in_file(source: str, path: Path, root: Path, file_key: str) -> list[Si
             continue
         private = privacy[id(owner)]
         form = form_id(owner.name, private)
+        base = line_offsets[owner.start_line - 1]
         found.append(
             Site(
                 file=file_key,
@@ -175,7 +228,14 @@ def sites_in_file(source: str, path: Path, root: Path, file_key: str) -> list[Si
                 mutant=raw.mutant,
                 category=raw.category,
                 mutation_id=mutation_id(
-                    file_key, owner.namespace, form, raw.start, raw.end, raw.original, raw.mutant
+                    file_key,
+                    owner.namespace,
+                    form,
+                    ranks[id(owner)],
+                    raw.start - base,
+                    raw.end - base,
+                    raw.original,
+                    raw.mutant,
                 ),
                 anchor_line=raw.anchor_line,
             )
@@ -198,7 +258,9 @@ def form_digests(source: str, path: Path, root: Path) -> dict[tuple[str, str], s
     digests = {}
     for key, fns in grouped.items():
         ordered = sorted(fns, key=lambda fn: (fn.start_line, fn.end_line))
-        parts = [digest(source, fn.start_line, fn.end_line) for fn in ordered]
+        parts = [
+            digest(source, _lead_in(source, fn.start_line), fn.end_line) for fn in ordered
+        ]
         digests[key] = hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
     return digests
 
